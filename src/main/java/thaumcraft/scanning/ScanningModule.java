@@ -28,6 +28,8 @@ public final class ScanningModule {
         ITEMS.register(bus);
         SOUNDS.register(bus);
         ScanningNetwork.register();
+        AspectTooltipNetwork.register();
+        MinecraftForge.EVENT_BUS.addListener(AspectTooltipNetwork::sync);
         MinecraftForge.EVENT_BUS.addListener(ScanningModule::reload);
         MinecraftForge.EVENT_BUS.addListener(ScanningModule::interact);
         MinecraftForge.EVENT_BUS.addListener(ScanningModule::interactSpecific);

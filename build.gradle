@@ -212,7 +212,7 @@ minecraft {
         server { args '--nogui' }
         gameTestServer {
             workingDirectory project.file('run/gametest-server')
-            property 'forge.enabledGameTestNamespaces', 'thaumcraft'
+            property 'forge.enabledGameTestNamespaces', project.hasProperty('shiftTooltipTests') ? 'thaumcraft_tooltip_qa' : 'thaumcraft'
         }
     }
 }
