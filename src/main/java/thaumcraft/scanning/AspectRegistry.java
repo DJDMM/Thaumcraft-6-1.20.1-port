@@ -24,6 +24,7 @@ import thaumcraft.api.aspects.Aspect;
 import thaumcraft.api.aspects.AspectList;
 
 import java.util.ArrayList;
+import java.util.function.Function;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -37,12 +38,16 @@ import java.util.Map;
  */
 public final class AspectRegistry {
     private static volatile Snapshot snapshot = Snapshot.empty();
+    private static volatile byte[] tooltipDefinitions = new byte[0];
 
     private AspectRegistry() {}
 
     public static AspectList getAspects(ItemStack stack) {
+        return getAspects(stack, snapshot);
+    }
+
+    private static AspectList getAspects(ItemStack stack, Snapshot data) {
         if (stack.isEmpty()) return new AspectList();
-        Snapshot data = snapshot;
         ResolutionBudget budget = new ResolutionBudget();
         AspectList result = data.resolve(stack, new HashSet<>(), 0, budget);
         // Never publish a partial answer if a pathological recipe graph exceeds its budget.
@@ -66,6 +71,15 @@ public final class AspectRegistry {
     }
 
     public static int definitionCount() { return snapshot.definitionCount; }
+
+    static byte[] tooltipDefinitions() { return tooltipDefinitions; }
+
+    /** Create an isolated tooltip resolver; never publish client state to the server snapshot. */
+    public static Function<ItemStack, AspectList> tooltipView(Map<ResourceLocation, JsonElement> definitions,
+                                                              RecipeManager recipes, RegistryAccess access) {
+        Snapshot view = parse(definitions, recipes, access);
+        return stack -> getAspects(stack, view);
+    }
 
     /** A per-query bound protects the server tick from exponential recipe graphs. */
     static final class ResolutionBudget {
@@ -147,49 +161,56 @@ public final class AspectRegistry {
 
         @Override
         protected void apply(Map<ResourceLocation, JsonElement> resources, ResourceManager resourceManager, ProfilerFiller profiler) {
-            Snapshot next = new Snapshot(manager, access);
-            List<Rule> rules = new ArrayList<>();
-            for (var entry : resources.entrySet()) {
-                JsonObject object = GsonHelper.convertToJsonObject(entry.getValue(), entry.getKey().toString());
-                String kind = GsonHelper.getAsString(object, "type");
-                if (!List.of("item", "item_tag", "block", "entity").contains(kind)) {
-                    throw new JsonParseException("Unknown aspect definition type " + kind + " in " + entry.getKey());
-                }
-                List<ResourceLocation> targets = new ArrayList<>();
-                for (JsonElement target : GsonHelper.getAsJsonArray(object, "targets")) {
-                    ResourceLocation id = ResourceLocation.tryParse(target.getAsString());
-                    if (id == null) throw new JsonParseException("Invalid target in " + entry.getKey());
-                    targets.add(id);
-                }
-                if (targets.isEmpty()) throw new JsonParseException("Empty targets in " + entry.getKey());
-                AspectList aspects = new AspectList();
-                for (var aspectEntry : GsonHelper.getAsJsonObject(object, "aspects").entrySet()) {
-                    Aspect aspect = Aspect.getAspect(aspectEntry.getKey());
-                    double amount = aspectEntry.getValue().getAsDouble();
-                    if (aspect == null || !Double.isFinite(amount) || amount < 1 || amount > 500 || amount != Math.floor(amount)) {
-                        throw new JsonParseException("Unknown aspect or invalid integer amount in " + entry.getKey() + ": " + aspectEntry.getKey());
-                    }
-                    aspects.add(aspect, (int) amount);
-                }
-                ResourceLocation base = object.has("base") ? ResourceLocation.tryParse(GsonHelper.getAsString(object, "base")) : null;
-                if (object.has("base") && base == null) throw new JsonParseException("Invalid base in " + entry.getKey());
-                rules.add(new Rule(kind, List.copyOf(targets), aspects, GsonHelper.getAsBoolean(object, "derive", false),
-                        base, GsonHelper.getAsInt(object, "priority", 0), entry.getKey()));
-            }
-            rules.sort(Comparator.comparingInt(Rule::priority).thenComparing(rule -> rule.source.toString()));
-            for (Rule rule : rules) {
-                Map<ResourceLocation, Rule> destination = switch (rule.kind) {
-                    case "item" -> next.items;
-                    case "block" -> next.blocks;
-                    case "entity" -> next.entities;
-                    default -> null;
-                };
-                if (destination == null) next.tags.add(0, rule);
-                else for (ResourceLocation target : rule.targets) destination.put(target, rule);
-            }
-            next.definitionCount = rules.size();
-            // Publish only a fully parsed snapshot. A malformed reload cannot partly mutate the registry.
+            Snapshot next = parse(resources, manager, access);
+            byte[] definitions = AspectTooltipNetwork.encodeDefinitions(resources);
+            // Publish only fully parsed definitions.
             snapshot = next;
+            tooltipDefinitions = definitions;
         }
+    }
+
+    private static Snapshot parse(Map<ResourceLocation, JsonElement> resources, RecipeManager manager, RegistryAccess access) {
+        Snapshot next = new Snapshot(manager, access);
+        List<Rule> rules = new ArrayList<>();
+        for (var entry : resources.entrySet()) {
+            JsonObject object = GsonHelper.convertToJsonObject(entry.getValue(), entry.getKey().toString());
+            String kind = GsonHelper.getAsString(object, "type");
+            if (!List.of("item", "item_tag", "block", "entity").contains(kind)) {
+                throw new JsonParseException("Unknown aspect definition type " + kind + " in " + entry.getKey());
+            }
+            List<ResourceLocation> targets = new ArrayList<>();
+            for (JsonElement target : GsonHelper.getAsJsonArray(object, "targets")) {
+                ResourceLocation id = ResourceLocation.tryParse(target.getAsString());
+                if (id == null) throw new JsonParseException("Invalid target in " + entry.getKey());
+                targets.add(id);
+            }
+            if (targets.isEmpty()) throw new JsonParseException("Empty targets in " + entry.getKey());
+            AspectList aspects = new AspectList();
+            for (var aspectEntry : GsonHelper.getAsJsonObject(object, "aspects").entrySet()) {
+                Aspect aspect = Aspect.getAspect(aspectEntry.getKey());
+                double amount = aspectEntry.getValue().getAsDouble();
+                if (aspect == null || !Double.isFinite(amount) || amount < 1 || amount > 500 || amount != Math.floor(amount)) {
+                    throw new JsonParseException("Unknown aspect or invalid integer amount in " + entry.getKey() + ": " + aspectEntry.getKey());
+                }
+                aspects.add(aspect, (int) amount);
+            }
+            ResourceLocation base = object.has("base") ? ResourceLocation.tryParse(GsonHelper.getAsString(object, "base")) : null;
+            if (object.has("base") && base == null) throw new JsonParseException("Invalid base in " + entry.getKey());
+            rules.add(new Rule(kind, List.copyOf(targets), aspects, GsonHelper.getAsBoolean(object, "derive", false),
+                    base, GsonHelper.getAsInt(object, "priority", 0), entry.getKey()));
+        }
+        rules.sort(Comparator.comparingInt(Rule::priority).thenComparing(rule -> rule.source.toString()));
+        for (Rule rule : rules) {
+            Map<ResourceLocation, Rule> destination = switch (rule.kind) {
+                case "item" -> next.items;
+                case "block" -> next.blocks;
+                case "entity" -> next.entities;
+                default -> null;
+            };
+            if (destination == null) next.tags.add(0, rule);
+            else for (ResourceLocation target : rule.targets) destination.put(target, rule);
+        }
+        next.definitionCount = rules.size();
+        return next;
     }
 }
